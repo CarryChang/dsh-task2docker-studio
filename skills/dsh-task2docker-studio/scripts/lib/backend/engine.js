@@ -2,44 +2,50 @@
    Edit src/backend/*.ts, run `pnpm run build && pnpm run build:portable`. Do not hand-edit. */
 /**
  * The task-to-docker engine: register any SSH-reachable runner and dispatch commands to it — in a
- * Docker container when an image is available, or backgrounded on the host otherwise. It composes the
- * pure command builders from `ssh.ts` and the `Store` ledger, and is fully unit-testable offline
- * through an injected `SshClient`.
+ * hardened Docker container when an image is available, or backgrounded on the host otherwise. It
+ * composes command builders and the local ledger, and is fully unit-testable offline through an
+ * injected `SshClient`.
  * @module dsh-task2docker-studio/backend/engine
  */
 import { randomBytes } from 'node:crypto';
-import { composeContainerLogs, composeContainerStart, composeContainerStatus, composeContainerStop, composeNativeLogs, composeNativeStart, composeNativeStatus, composeNativeStop, } from "./ssh.js";
-import { normalizeRunner, resolvePassword } from "./registry.js";
+import { posix } from 'node:path';
+import { composeContainerLogs, composeContainerStart, composeContainerStatus, composeContainerStop, composeNativeLogs, composeNativeStart, composeNativeStatus, composeNativeStop, DEFAULT_DOCKER_OPTIONS, validateDockerOptions, } from "./ssh.js";
+import { normalizeRunner, normalizeSecretSources, resolvePassword, validateRunnerSecret, } from "./registry.js";
 import { Task2DockerError } from "./types.js";
-/**
- * Runs jobs on registered runners and keeps a local ledger so later calls can find them by id.
- */
+const IMAGE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/:@+-]*$/;
+const REMOTE_PATH_PATTERN = /^[A-Za-z0-9_./:@%+=,-]+$/;
+const NATIVE_LOG_PATTERN = /^\/tmp\/t2d-[A-Za-z0-9]{6}\/output\.log$/;
+const NATIVE_EXIT_PATTERN = /^\/tmp\/t2d-[A-Za-z0-9]{6}\/exit-code$/;
+const BLOCKED_MOUNT_HOSTS = new Set(['/', '/dev', '/proc', '/sys', '/run', '/var/run', '/run/docker.sock', '/var/run/docker.sock']);
+/** Runs jobs on registered runners and keeps a local ledger so later calls can find them by id. */
 export class Task2DockerEngine {
     store;
     ssh;
     newId;
     now;
+    secrets;
+    docker;
     /**
      * @param store - runner + job persistence.
-     * @param ssh - remote command executor (production ssh client or a fake in tests).
-     * @param options - id/clock seams.
+     * @param ssh - remote command executor.
+     * @param options - id, clock, secret, and container-limit seams.
      */
     constructor(store, ssh, options = {}) {
         this.store = store;
         this.ssh = ssh;
         this.newId = options.idFactory ?? (() => randomBytes(4).toString('hex'));
         this.now = options.now ?? (() => new Date().toISOString());
+        this.secrets = normalizeSecretSources(options.secrets ?? {});
+        this.docker = validateDockerOptions(options.docker ?? DEFAULT_DOCKER_OPTIONS);
     }
     /** Register (or replace) a runner from user-supplied fields; returns the stored definition. */
     registerRunner(input) {
         const runner = normalizeRunner(input);
+        validateRunnerSecret(runner, this.secrets);
         this.store.putRunner(runner);
         return runner;
     }
-    /**
-     * List every registered runner. A stored runner carries only credential *pointers* (passwordEnv /
-     * passwordFile), never the secret itself, so the list is safe to show.
-     */
+    /** List every registered runner. Stored runners contain only a secret alias, never a secret source. */
     listRunners() {
         return Object.values(this.store.runners());
     }
@@ -49,23 +55,29 @@ export class Task2DockerEngine {
     }
     /**
      * Dispatch one command to a runner and track it as a job.
-     * @param args - runner name, command, optional image, host paths to mount into the container,
-     *   and whether to force native (no container).
+     * @param args - runner name, command, optional image, host paths to mount, and native mode.
+     * @param signal - cancellation for the SSH process that starts the job.
      * @returns the created job record.
      */
-    async run(args) {
+    async run(args, signal) {
+        signal?.throwIfAborted();
         const runner = this.store.getRunner(args.runner);
         if (!args.command.trim())
             throw new Task2DockerError('A run needs a non-empty command.');
-        const id = this.newId();
         const useImage = args.native ? undefined : (args.image ?? runner.defaultImage);
-        if (args.mounts?.length && !useImage) {
+        if (useImage !== undefined)
+            validateImage(useImage);
+        const mounts = args.mounts ?? [];
+        if (mounts.length > 0 && useImage === undefined) {
             throw new Task2DockerError('mounts need a container: pass an image (or give the runner a defaultImage), or drop mounts for a native run.');
         }
-        const plan = useImage
-            ? planContainer(id, useImage, args.command, args.mounts ?? [])
-            : planNative(id, args.command);
-        const result = await this.ssh.run(this.target(runner), plan.command);
+        if (mounts.length > 0)
+            validateMounts(mounts);
+        const id = this.newId();
+        const plan = useImage !== undefined
+            ? planContainer(id, useImage, args.command, mounts, this.docker)
+            : planNative(args.command);
+        const result = await this.ssh.run(this.target(runner), plan.command, signal);
         if (!result.ok) {
             throw new Task2DockerError(`Failed to start the job on "${runner.name}": ${firstLine(result.stderr || result.stdout) || `exit ${result.exitCode}`}`);
         }
@@ -81,16 +93,31 @@ export class Task2DockerEngine {
             finishedAt: null,
             handle: plan.handle(result.stdout),
         };
-        return this.store.putJob(record);
+        try {
+            this.store.putJob(record);
+        }
+        catch (error) {
+            const cleanup = await this.cleanupStarted(runner, record.handle);
+            throw new Task2DockerError(`Job ${id} started on "${runner.name}" but could not be saved locally: ${error instanceof Error ? error.message : String(error)}. Remote cleanup ${cleanup}.`);
+        }
+        if (signal?.aborted) {
+            throw new Task2DockerError(`Job ${id} started on "${runner.name}" and was saved, but the call was cancelled. Use t2d_status, t2d_logs, or t2d_stop with this job id.`);
+        }
+        return record;
     }
     /** Re-query a job's live state, update the ledger, and return it. */
-    async status(jobId) {
+    async status(jobId, signal) {
+        signal?.throwIfAborted();
         const job = this.store.getJob(jobId);
         const runner = this.store.getRunner(job.runner);
         const probe = job.handle.kind === 'container'
             ? composeContainerStatus(job.handle.container)
-            : composeNativeStatus(job.handle.pid, job.handle.log);
-        const result = await this.ssh.run(this.target(runner), probe);
+            : composeNativeStatus(job.handle.pid, job.handle.exitFile);
+        const result = await this.ssh.run(this.target(runner), probe, signal);
+        signal?.throwIfAborted();
+        if (!result.ok) {
+            throw new Task2DockerError(`Failed to query job "${jobId}": ${firstLine(result.stderr || result.stdout) || `exit ${result.exitCode}`}`);
+        }
         const { state, exitCode } = job.handle.kind === 'container' ? parseContainerStatus(result.stdout) : parseNativeStatus(result.stdout);
         const next = {
             ...job,
@@ -101,82 +128,143 @@ export class Task2DockerEngine {
         return this.store.putJob(next);
     }
     /**
-     * Push a local file or directory to a runner host (e.g. code or a skill to stage before a run).
+     * Push a local file or directory to a runner host.
      * @param args - runner name, local source, remote destination, recursive flag.
-     * @returns where the files landed and whether the transfer succeeded.
+     * @param signal - cancellation for the SCP process.
+     * @returns where the files landed.
      */
-    async copyTo(args) {
+    async copyTo(args, signal) {
+        validateTransferPaths(args.local, args.remote);
         const runner = this.store.getRunner(args.runner);
-        if (!args.local.trim() || !args.remote.trim())
-            throw new Task2DockerError('copy needs a non-empty local and remote path.');
-        const result = await this.ssh.copyTo(this.target(runner), args.local, args.remote, args.recursive ?? false);
+        const result = await this.ssh.copyTo(this.target(runner), args.local, args.remote, args.recursive ?? false, signal);
+        signal?.throwIfAborted();
         if (!result.ok)
             throw new Task2DockerError(`copy to "${runner.name}" failed: ${firstLine(result.stderr || result.stdout) || `exit ${result.exitCode}`}`);
         return { runner: runner.name, local: args.local, remote: args.remote };
     }
     /**
-     * Pull a file or directory from a runner host back to the local machine (e.g. task artifacts).
+     * Pull a file or directory from a runner host back to the local machine.
      * @param args - runner name, remote source, local destination, recursive flag.
-     * @returns where the files landed and whether the transfer succeeded.
+     * @param signal - cancellation for the SCP process.
+     * @returns where the files landed.
      */
-    async copyFrom(args) {
+    async copyFrom(args, signal) {
+        validateTransferPaths(args.local, args.remote);
         const runner = this.store.getRunner(args.runner);
-        if (!args.local.trim() || !args.remote.trim())
-            throw new Task2DockerError('copy needs a non-empty local and remote path.');
-        const result = await this.ssh.copyFrom(this.target(runner), args.remote, args.local, args.recursive ?? false);
+        const result = await this.ssh.copyFrom(this.target(runner), args.remote, args.local, args.recursive ?? false, signal);
+        signal?.throwIfAborted();
         if (!result.ok)
             throw new Task2DockerError(`copy from "${runner.name}" failed: ${firstLine(result.stderr || result.stdout) || `exit ${result.exitCode}`}`);
         return { runner: runner.name, remote: args.remote, local: args.local };
     }
-    /** Read the output of a job; `followSec` live-samples for that window so monitoring returns promptly. */
-    async logs(jobId, tail, followSec) {
+    /** Read bounded job output; `followSec` live-samples for that window. */
+    async logs(jobId, tail, followSec, signal) {
+        signal?.throwIfAborted();
         const job = this.store.getJob(jobId);
         const runner = this.store.getRunner(job.runner);
         const probe = job.handle.kind === 'container'
             ? composeContainerLogs(job.handle.container, tail, followSec)
             : composeNativeLogs(job.handle.log, tail, followSec);
-        const result = await this.ssh.run(this.target(runner), probe);
+        const result = await this.ssh.run(this.target(runner), probe, signal);
+        signal?.throwIfAborted();
+        if (!result.ok) {
+            throw new Task2DockerError(`Failed to read logs for job "${jobId}": ${firstLine(result.stderr || result.stdout) || `exit ${result.exitCode}`}`);
+        }
         return { output: result.stdout };
     }
-    /** Stop a job (container rm / kill pid) and mark it stopped. */
-    async stop(jobId) {
+    /** Stop a job, remove its container or private native log directory, and mark it stopped. */
+    async stop(jobId, signal) {
+        signal?.throwIfAborted();
         const job = this.store.getJob(jobId);
         const runner = this.store.getRunner(job.runner);
         const probe = job.handle.kind === 'container'
             ? composeContainerStop(job.handle.container)
-            : composeNativeStop(job.handle.pid);
-        await this.ssh.run(this.target(runner), probe);
+            : composeNativeStop(job.handle.pid, job.handle.log, job.handle.exitFile);
+        const result = await this.ssh.run(this.target(runner), probe, signal);
+        signal?.throwIfAborted();
+        if (!result.ok) {
+            throw new Task2DockerError(`Failed to stop job "${jobId}": ${firstLine(result.stderr || result.stdout) || `exit ${result.exitCode}`}`);
+        }
         const next = { ...job, state: 'STOPPED', exitCode: null, finishedAt: this.now() };
         return this.store.putJob(next);
     }
-    /** Resolve an ephemeral SSH target (including the password at call time) for a runner. */
+    /** Best-effort cleanup when a started job cannot be recorded locally. */
+    async cleanupStarted(runner, handle) {
+        const probe = handle.kind === 'container'
+            ? composeContainerStop(handle.container)
+            : composeNativeStop(handle.pid, handle.log, handle.exitFile);
+        try {
+            const result = await this.ssh.run(this.target(runner), probe);
+            return result.ok ? 'was requested' : 'failed';
+        }
+        catch (error) {
+            return `failed: ${error instanceof Error ? error.message : String(error)}`;
+        }
+    }
+    /** Resolve an ephemeral SSH target, including the password at call time. */
     target(runner) {
         return {
             host: runner.host,
             port: runner.port,
             user: runner.user,
             auth: runner.auth,
-            password: resolvePassword(runner),
+            password: resolvePassword(runner, this.secrets),
         };
     }
 }
-function planContainer(id, image, command, mounts) {
+function validateImage(image) {
+    if (image.length > 255 || !IMAGE_PATTERN.test(image)) {
+        throw new Task2DockerError('Container image must be a Docker image reference without whitespace, shell characters, or a leading dash.');
+    }
+}
+function validateAbsolutePosixPath(value, subject) {
+    if (!value.startsWith('/') || value.length > 4096 || /[\0\r\n]/.test(value) || value.split('/').includes('..')) {
+        throw new Task2DockerError(`${subject} must be an absolute POSIX path without control characters or parent traversal.`);
+    }
+}
+function validateMounts(mounts) {
+    for (const mount of mounts) {
+        validateAbsolutePosixPath(mount.host, 'Mount host path');
+        validateAbsolutePosixPath(mount.container, 'Mount container path');
+        if (BLOCKED_MOUNT_HOSTS.has(posix.normalize(mount.host))) {
+            throw new Task2DockerError(`Mount host path "${mount.host}" is blocked because it can expose host control interfaces.`);
+        }
+        if (mount.container === '/') {
+            throw new Task2DockerError('Mounting over the container root filesystem is not allowed.');
+        }
+    }
+}
+function validateTransferPaths(local, remote) {
+    if (!local.trim() || /[\0\r\n]/.test(local)) {
+        throw new Task2DockerError('copy needs a non-empty local path without control characters.');
+    }
+    if (!remote.startsWith('/') || remote.length > 4096 || !REMOTE_PATH_PATTERN.test(remote) || remote.split('/').includes('..')) {
+        throw new Task2DockerError('Remote copy path must be an absolute POSIX path without whitespace, shell characters, or parent traversal.');
+    }
+}
+function planContainer(id, image, command, mounts, options) {
     const container = `t2d-${id}`;
     return {
         mode: 'container',
-        command: composeContainerStart(container, image, command, mounts),
-        request: `docker run ${image}: ${command}`,
+        command: composeContainerStart(container, image, command, mounts, options),
+        request: `docker run ${image}`,
         handle: () => ({ kind: 'container', container }),
     };
 }
-function planNative(id, command) {
-    const log = `/tmp/t2d-${id}.log`;
+function planNative(command) {
     return {
         mode: 'native',
-        command: composeNativeStart(command, log),
-        request: `nohup ${command}`,
-        handle: stdout => ({ kind: 'native', pid: stdout.trim().split(/\s+/).pop() ?? '', log }),
+        command: composeNativeStart(command),
+        request: 'nohup background command',
+        handle: parseNativeHandle,
     };
+}
+function parseNativeHandle(stdout) {
+    const [pid, log, exitFile, extra] = stdout.trim().split('|');
+    if (pid === undefined || log === undefined || exitFile === undefined || extra !== undefined || !/^\d+$/.test(pid) || !NATIVE_LOG_PATTERN.test(log) || !NATIVE_EXIT_PATTERN.test(exitFile) || log.slice(0, log.lastIndexOf('/')) !== exitFile.slice(0, exitFile.lastIndexOf('/'))) {
+        throw new Task2DockerError('The runner returned an invalid native job handle; the task may have started but cannot be tracked safely.');
+    }
+    return { kind: 'native', pid, log, exitFile };
 }
 function parseContainerStatus(stdout) {
     const [status, code] = stdout.trim().split('|');
@@ -188,12 +276,13 @@ function parseContainerStatus(stdout) {
     return { state: Number.isNaN(exit) ? 'UNKNOWN' : exit === 0 ? 'SUCCEEDED' : 'FAILED', exitCode: Number.isNaN(exit) ? null : exit };
 }
 function parseNativeStatus(stdout) {
-    const trimmed = stdout.trim();
-    if (trimmed.startsWith('RUNNING'))
+    const [status, code] = stdout.trim().split('|');
+    if (status === 'RUNNING')
         return { state: 'RUNNING', exitCode: null };
-    if (trimmed.startsWith('DONE'))
-        return { state: 'SUCCEEDED', exitCode: null };
-    return { state: 'UNKNOWN', exitCode: null };
+    if (status !== 'DONE' || code === undefined || !/^\d+$/.test(code))
+        return { state: 'UNKNOWN', exitCode: null };
+    const exitCode = Number.parseInt(code, 10);
+    return { state: exitCode === 0 ? 'SUCCEEDED' : 'FAILED', exitCode };
 }
 /** First non-empty line, for a compact failure reason. */
 function firstLine(text) {

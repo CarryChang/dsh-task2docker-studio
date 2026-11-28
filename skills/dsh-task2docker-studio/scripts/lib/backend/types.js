@@ -7,7 +7,7 @@
  * controls and can reach over SSH, with optional Docker for containerized isolation.
  * @module dsh-task2docker-studio/backend/types
  */
-/** A GraphQL-free, typed failure surfaced to the model as `ok:false`. */
+/** A typed, actionable failure surfaced to the model as `ok:false`. */
 export class Task2DockerError extends Error {
     /** Marks the failure as an expected, actionable condition rather than an internal crash. */
     actionable = true;

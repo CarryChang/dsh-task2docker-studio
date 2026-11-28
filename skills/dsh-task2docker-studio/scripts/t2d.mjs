@@ -2,22 +2,22 @@
 /**
  * Standalone CLI for the dsh-task2docker-studio Agent Skill. Runs the same dispatch logic as the DeepSeek
  * Harness t2d_* tools with plain Node and no harness, so Claude Code / Cursor / Copilot can call it through
- * their shell tool. It talks to runners over `ssh` / `sshpass` and Docker, exactly like the plugin.
+ * their shell tool. It talks to runners over key-authenticated `ssh` / `scp` and Docker.
  *
  * Usage:
- *   node t2d.mjs register --name <n> --host <h> [--port 22] [--user root] [--auth key|sshpass]
- *                         [--password-env <VAR>] [--password-file <path>] [--image <img>] [--labels a,b]
+ *   node t2d.mjs register --name <n> --host <h> [--port 22] [--user root] [--auth key]
+ *                         [--image <img>] [--labels a,b]
  *   node t2d.mjs list
  *   node t2d.mjs remove --name <n>
- *   node t2d.mjs run    --runner <n> --command "<cmd>" [--image <img>] [--native] [--mount host:container[:ro]]...
+ *   node t2d.mjs run    --runner <n> --command "<cmd>" [--image <img>] [--native] [--mount host:container[:ro|rw]]...
  *   node t2d.mjs status --job <id>
  *   node t2d.mjs logs   --job <id> [--tail 100] [--follow <sec>]
  *   node t2d.mjs copyto   --runner <n> --local <path> --remote <path> [--recursive]
  *   node t2d.mjs copyfrom --runner <n> --remote <path> --local <path> [--recursive]
  *   node t2d.mjs stop   --job <id>
  *
- * State (runners + jobs) lives in $T2D_STATE_DIR or ~/.dsh-task2docker. Passwords are read at call time
- * from $T2D_* env names or a 0600 file given at register; nothing secret is stored or printed.
+ * State (runners + jobs) lives in $T2D_STATE_DIR or ~/.dsh-task2docker. The standalone CLI supports
+ * key/agent authentication only; password auth is available in DSH through deployment-bound secret aliases.
  * Prints one JSON object to stdout: { ok: true, result } or { ok: false, error }. Non-zero exit on error.
  */
 import { readFileSync } from 'node:fs'
@@ -60,15 +60,16 @@ function asArray(value) {
   return [].concat(value).filter(v => typeof v === 'string')
 }
 
-/** Parse a `--mount host:container[:ro]` string into a container mount. */
+/** Parse `--mount host:container[:ro|rw]`; omitted mode stays read-only by default. */
 function parseMount(spec) {
   const parts = String(spec).split(':')
-  const readonly = parts.at(-1) === 'ro'
-  if (readonly) parts.pop()
+  const mode = parts.at(-1)
+  const readonly = mode === 'ro' ? true : mode === 'rw' ? false : undefined
+  if (readonly !== undefined) parts.pop()
   const host = parts[0] ?? ''
   const container = parts.slice(1).join(':')
-  if (!host || !container) throw new Error(`bad --mount "${spec}"; expected host:container[:ro]`)
-  return { host, container, readonly }
+  if (!host || !container) throw new Error(`bad --mount "${spec}"; expected host:container[:ro|rw]`)
+  return { host, container, ...(readonly !== undefined ? { readonly } : {}) }
 }
 
 async function readStdin() {
@@ -98,14 +99,15 @@ function requireFlag(name) {
 async function main() {
   switch (command) {
     case 'register':
+      if (flags.auth === 'sshpass') {
+        throw new Error('The standalone CLI supports key auth only. Configure a deployment-bound secretRef in DSH for password auth.')
+      }
       return engine.registerRunner({
         name: requireFlag('name'),
         host: requireFlag('host'),
         port: flags.port ? Number(flags.port) : undefined,
         user: typeof flags.user === 'string' ? flags.user : undefined,
-        auth: flags.auth === 'sshpass' ? 'sshpass' : flags.auth === 'key' ? 'key' : undefined,
-        passwordEnv: typeof flags['password-env'] === 'string' ? flags['password-env'] : undefined,
-        passwordFile: typeof flags['password-file'] === 'string' ? flags['password-file'] : undefined,
+        auth: flags.auth === undefined ? undefined : 'key',
         defaultImage: typeof flags.image === 'string' ? flags.image : undefined,
         labels: typeof flags.labels === 'string' ? String(flags.labels).split(',').map(s => s.trim()).filter(Boolean) : undefined,
       })

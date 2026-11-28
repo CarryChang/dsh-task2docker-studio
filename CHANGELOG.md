@@ -2,6 +2,29 @@
 
 All notable changes to this project follow the plugin's own versioning.
 
+## 0.6.0
+
+Security hardening and release cleanup.
+
+- Every model-visible tool now requires one-shot user approval and forwards cancellation to owned
+  SSH/SCP processes. Cancellation settles only after child exit.
+- SSH user/host/port validation and `--` argv separators prevent option injection. Host-key checking
+  defaults to strict; `accept-new` is an explicit deployment setting.
+- Password auth no longer accepts model-supplied environment variable names or file paths. Trusted
+  `secretRef` aliases bind each secret to an SSH host allowlist. The standalone CLI is key-auth only.
+- Containers use a read-only root filesystem, bounded `/tmp`, dropped capabilities, no new
+  privileges, a non-root user, no network by default, resource limits, and read-only mounts by
+  default. Sensitive host control mounts are blocked after lexical normalization and runner-side
+  realpath preflight. Container users must be canonical non-root numeric UIDs.
+- Container commands explicitly override the image entrypoint with `bash`.
+- Native jobs use random owner-only log directories, a separate process group, real exit-code
+  capture, and cleanup on stop.
+- State writes are atomic and owner-only on POSIX; Windows inherited ACLs are removed and access is limited to the current user. Raw task commands are no longer persisted.
+- SSH/SCP output is capped at 4 MiB per stream.
+- Builds clean generated outputs first, portable generation removes stale files, and the publish
+  file list names only current modules. Retired OpenBayes/HyperAI GraphQL artifacts are removed.
+- Legacy `passwordEnv` / `passwordFile` runner records are rejected with a migration message.
+
 ## 0.5.0
 
 File transfer and log-based monitoring of in-container tasks.

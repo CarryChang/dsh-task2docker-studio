@@ -2,47 +2,42 @@
 
 [English](README.md) · **简体中文**
 
-[DeepSeek Harness](https://github.com/deepseek-ai) 的「任务转容器」插件：把计算从性能较弱或安全受限的宿主机，卸载到**你自己拥有的服务器**上执行。宿主机只做控制端——注册一台 runner、下发任务、跟进结果。
+[DeepSeek Harness](https://github.com/deepseek-ai) 的「任务转容器」插件：把计算从性能较弱或安全受限的控制器卸载到**你自己拥有的服务器**。控制器只负责注册 runner、下发任务和跟进结果。
 
-**不绑定任何厂家。** runner 就是你用 SSH 能连上的任意机器：云服务器、GPU 机器、集群登录节点。无需第三方 API key。
+**不绑定任何厂家。** runner 就是能用 SSH 访问的任意机器：云服务器、GPU 机器、集群登录节点。后端不依赖厂家 SDK 或第三方 API key。
 
-面向两类场景：
+主要场景：
 
-- **宿主机弱于目标机。** 模型放不下、构建太慢、批处理太大——丢到扛得住的服务器上跑。
-- **安全执行。** 不受信任或试验性代码在那台服务器的一个一次性 Docker 容器里跑，与你正在打字的本机隔离。
+- 本机放不下模型、构建太慢或批处理太大，把任务转移到能力更强的服务器。
+- 用 runner 上的加固容器把试验性代码与控制器隔离；需要宿主机权限时再显式选择原生模式。
 
-任务在设了镜像时以**分离式容器**运行（推荐用于隔离），否则**在宿主机后台运行**。
+指定镜像时以**分离式加固容器**运行，否则以**远程宿主机后台进程**运行。
 
-## 同时可作为通用 Agent Skill
+## 默认安全策略
 
-技能与工具已按开放 Agent Skills 格式放在 [`skills/dsh-task2docker-studio/`](skills/dsh-task2docker-studio)：一份 `SKILL.md` 加一个纯标准库的 `scripts/t2d.mjs` 命令行。无需 DeepSeek Harness，即可装进 Claude Code、Cursor、Copilot 等 20+ agent，用 shell 直接驱动同一套下发逻辑。见[下方独立用法](#作为独立-agent-skill-使用)。
+- 所有模型可见的 `t2d_*` 调用都必须得到用户单次审批；拒绝、取消或审批不可用都会停止操作。
+- SSH 主机密钥默认严格校验，未知密钥直接拒绝。
+- 密码认证只能使用部署侧配置的 `secretRef` 别名，别名绑定 SSH 主机白名单；模型不能提供环境变量名或文件路径。
+- SSH/SCP 响应取消并等待子进程退出；每个输出流最多捕获 4 MiB。
+- runner/job 状态使用原子、仅所有者可写的文件；原始任务命令不落盘。
+- 容器默认只读根文件系统、限制 `/tmp`、删除 capabilities、禁止提权、使用非 root 用户、默认断网，并限制 PID、内存和 CPU。
+- 原生任务使用随机所有者私有日志目录、独立进程组，并记录真实退出码。
 
-## 给到 agent 的能力
+## Agent 能力
 
 | 工具 | 作用 |
 |---|---|
-| `t2d_register_runner` | 登记 runner：name、host、port、user、auth（`key`/`sshpass`）、可选默认镜像 |
-| `t2d_list_runners` | 列出已登记 runner（只显示凭据指针，绝不显示密钥） |
-| `t2d_remove_runner` | 忘记一台 runner |
-| `t2d_copy_to` | 把本地文件/目录（代码、数据、skill）通过 scp 推到 runner |
-| `t2d_copy_from` | 把产物（checkpoint、报告）从 runner 拉回本地 |
-| `t2d_run` | 把一条命令下发到 runner → 受跟踪的 job（容器或原生）；可用 `mounts` 把宿主机路径挂进容器 |
-| `t2d_status` | 轮询 job：RUNNING / SUCCEEDED / FAILED / STOPPED + 退出码 |
-| `t2d_logs` | 取 job 输出末尾若干行，或在限定秒数内实时跟随，监控容器内任务执行 |
-| `t2d_stop` | 停止 job |
+| `t2d_register_runner` | 注册 runner，使用公钥认证或部署侧 `secretRef` |
+| `t2d_list_runners` | 列出 runner 和秘密别名 |
+| `t2d_remove_runner` | 删除 runner 配置 |
+| `t2d_copy_to` | 通过 `scp` 上传本地文件或目录 |
+| `t2d_copy_from` | 通过 `scp` 拉回产物 |
+| `t2d_run` | 下发命令并创建受跟踪的容器或原生 job |
+| `t2d_status` | 查询状态和退出码 |
+| `t2d_logs` | 读取末尾日志或在限时窗口内跟随 |
+| `t2d_stop` | 停止任务并删除容器或私有原生日志 |
 
-外加内置技能（`task2docker-studio`），教授闭环：list → register → copy_to → run(带 mounts) → status → logs → copy_from → stop，含容器 vs 原生、文件传输与保密规则。
-
-## 核心工作流
-
-固定闭环，宿主机始终只当控制端：
-
-1. **t2d_list_runners** —— 先看有没有已登记的机器；没有就问用户要服务器信息，用 **t2d_register_runner** 添加：name、host，可选 port（22）/user（root）/auth，并可给一个 defaultImage，之后下发自动进容器。
-2. **t2d_copy_to** —— 任务需要本地代码/数据/skill 时，先把文件 scp 到 runner 的某个宿主机路径，再用 **t2d_run** 的 `mounts` 把它挂进容器；不要把文件内容内联进命令。
-3. **t2d_run** —— 把一条命令下发到指定 runner，后台起一个 job 并返回 job id。有镜像就以分离式 Docker 容器跑；否则 nohup 后台跑。重活或破坏性命令先复述「在哪跑、跑什么、代价」再动手。
-4. **t2d_status** + **t2d_logs** —— 用 job id 查状态与退出码；`t2d_logs` 可取末尾日志，也可给一个 `follow` 秒数窗口实时跟随，在不阻塞的前提下监控容器内任务的执行进展。
-5. **t2d_copy_from** —— 把 checkpoint、报告等产物从 runner 拉回本地。
-6. **t2d_stop** / **t2d_remove_runner** —— 取消任务（容器 `docker rm`、原生 `kill`）；仅在用户要忘记服务器时才 remove。
+内置 `task2docker-studio` Skill 会指导 list → register → copy_to → run → status → logs → copy_from → stop 流程。
 
 ## 安装（DeepSeek Harness）
 
@@ -50,105 +45,154 @@
 dsh plugin --profile web add https://github.com/CarryChang/dsh-task2docker-studio
 ```
 
+DSH 插件需要 `approval` 服务。没有审批应答通道时，所有工具调用都会失败关闭。
+
 ## 配置
 
-推荐在对话里现场登记 runner：
+可在对话中登记公钥认证 runner：
 
-```
-> 我有一台服务器 203.0.113.10，root + 公钥免密，名字叫 gpu-box，帮我登记，之后训练都丢它上面跑
+```text
+> 我有一台 203.0.113.10，root 公钥免密，登记成 gpu-box。
 ```
 
-或在 profile 的 `cordis.yml` 里预置，加载即可用：
+也可在 `cordis.yml` 中预置 runner 和可信秘密来源：
 
 ```yaml
 - id: task2docker
   name: dsh-task2docker-studio
   config:
-    stateDir: ''                 # 默认 ~/.dsh-task2docker（runners.json + jobs.json）
+    stateDir: ''                 # 默认 ~/.dsh-task2docker
     sshTimeoutSec: 60
+    sshHostKeyPolicy: strict     # strict 或 accept-new
+    secrets:
+      isolated-pw:
+        env: ISOLATED_PW         # env 与 file 二选一
+        # file: /run/secrets/isolated_pw
+        hosts: [203.0.113.20]    # 必需的主机白名单
+    docker:
+      network: none              # none 或 bridge
+      pidsLimit: 256
+      memory: 2g
+      cpus: 2
+      user: '65534:65534'
+      tmpfsSize: 256m
     runners:
       - name: gpu-box
         host: 203.0.113.10
         user: root
         auth: key
-        defaultImage: nvidia/cuda:12.4.1-base-ubuntu22.04
+        defaultImage: pytorch:2.4
       - name: isolated
         host: 203.0.113.20
         auth: sshpass
-        passwordEnv: ISOLATED_PW # 或 passwordFile: /run/secrets/isolated_pw
+        secretRef: isolated-pw
 ```
 
 ### 凭据
 
-- **公钥 / agent 认证**不存任何密钥——常规路径。
-- **密码认证（sshpass）**只存一个指针：`passwordEnv` 指明环境变量名，`passwordFile` 指明 0600 文件路径。密码在调用瞬间读取，绝不写进台账，也不出现在任何工具输出里。
+- **公钥 / agent 认证**不保存秘密，是推荐方式。
+- **密码认证**只保存别名。别名在调用时解析为环境变量或所有者私有普通文件；主机不在白名单时拒绝使用。
+- 控制器进行密码认证时需要安装 `sshpass`。密码通过临时 `0600` 文件传递，SSH/SCP 进程退出后删除。
+- 严格主机密钥校验要求 runner 密钥已存在于控制器的 `known_hosts`。先通过正常 SSH 流程建立信任。
 
-## 试用
+## 容器策略
 
-```
-> 把 ./train.py 丢到 gpu-box 上用 pytorch:2.4 镜像跑起来，跑完告诉我状态
-> 这段不受信任的脚本别在我本机跑，去 isolated 上开个容器执行，只看输出
-> 在我构建机上跑 npm ci && npm test，并把日志 tail 回来
-```
+容器运行始终包含：
 
-把本地代码传到 runner、挂载进容器、实时跟随日志、再拉回产物：
-
-```sh
-node scripts/t2d.mjs copyto --runner gpu-box --local ./src --remote /data/src --recursive
-node scripts/t2d.mjs run --runner gpu-box --command "python /data/src/train.py" --mount /data/src:/workspace
-node scripts/t2d.mjs logs --job <id> --follow 60 --tail 80
-node scripts/t2d.mjs copyfrom --runner gpu-box --remote /data/out --local ./out --recursive
-```
-
-## 架构
-
-```
-src/
-  index.ts             插件入口：Config + 技能 + 7 个 t2d_* 工具（唯一接触 Cordis 的文件）
-  skill.ts             内置「任务转 runner」方法论
-  backend/             与 DSH 无关、可离线测试
-    types.ts           Runner、SshTarget、JobRecord、ExecResult、SshClient、Task2DockerError
-    ssh.ts             shell 引号、docker/原生命令拼装、ssh+sshpass argv、SSH 客户端
-    registry.ts        runner + job 的 JSON 台账；密码指针解析
-    engine.ts          Task2DockerEngine：register / list / remove / run / status / logs / stop
-scripts/
-  smoke.ts             离线确定性冒烟（假 SSH 客户端 + 临时台账）
-  build-portable.mjs   从编译后的无 DSH 依赖模块派生 Agent Skill 运行时
+```text
+--read-only
+--cap-drop=ALL
+--security-opt=no-new-privileges
+--init
+--tmpfs /tmp:rw,noexec,nosuid,size=<configured>
+--user <非 root 数字 UID[:GID]>
+--entrypoint bash
+--network <none|bridge>
+--pids-limit <configured>
+--memory <configured>
+--cpus <configured>
 ```
 
-引擎通过注入的 `SshClient` 与 runner 交互，整条下发链路都用假实现离线单测。任何能 SSH 到的机器都是 runner，后端里没有任何厂家 SDK。
+挂载默认只读。确实需要写入暂存目录时才设置 `readonly: false`。Docker socket、根目录、`/dev`、`/proc`、`/sys`、`/run` 和 `/var/run` 宿主机挂载被禁止。runner 启动前还会用 `realpath` 解析源路径，拒绝 `.`/`//` 等价路径和指向被禁控制路径的符号链接。
+
+这是更强的隔离，但不是专门的敌意代码沙箱：容器仍共享 runner 内核，`bridge` 网络也允许外联。原生模式拥有远程宿主机完整用户权限，只在确有必要时使用。
+
+## 示例
+
+```text
+> 把 ./src 上传到 gpu-box 的 /data/src，只读挂载，用 pytorch:2.4 跑 python /workspace/train.py。
+> 查看状态，并实时跟 60 秒日志。
+> 完成后把 /data/out 拉回 ./out。
+```
+
+文件流程：
+
+1. `t2d_copy_to` 把代码或数据暂存到 runner。
+2. `t2d_run` 把暂存路径挂进容器。
+3. `t2d_status` 和 `t2d_logs` 观察任务。
+4. `t2d_copy_from` 拉回产物。
+
+## 状态与失败行为
+
+- `runners.json` 和 `jobs.json` 保存在 `stateDir`，POSIX 上以所有者权限原子写入；Windows 上会移除继承 ACL，只授予当前用户访问权。
+- `jobs.json` 只保存非敏感启动摘要，不保存原始命令。
+- 原生 job 记录 PID、私有日志路径和退出码文件；非零退出为 `FAILED`，缺少退出记录为 `UNKNOWN`。
+- 停止原生任务会终止进程组并删除私有日志目录；停止容器会删除容器。
+- 取消 SSH/SCP 调用后，工具会等待拥有的子进程退出才结束。
+- 旧 `passwordEnv` / `passwordFile` runner 记录会被拒绝，需要改用配置的 `secretRef` 重新登记。
 
 ## 作为独立 Agent Skill 使用
 
-`skills/dsh-task2docker-studio/` 是自成一体的开放格式 Agent Skill——复制该目录或用你 agent 的技能安装器装入 Claude Code / Cursor / Copilot，然后用 shell 驱动：
+开放格式 Skill 位于 [`skills/dsh-task2docker-studio/`](skills/dsh-task2docker-studio)，附带纯标准库 CLI，可脱离 DSH 使用：
 
 ```sh
 cd skills/dsh-task2docker-studio
 node scripts/t2d.mjs register --name gpu-box --host 203.0.113.10 --user root --image pytorch:2.4
-node scripts/t2d.mjs run --runner gpu-box --command "python train.py"        # 分离式容器
+node scripts/t2d.mjs run --runner gpu-box --command "python train.py"
 node scripts/t2d.mjs status --job <id>
-node scripts/t2d.mjs logs   --job <id> --tail 80
-node scripts/t2d.mjs stop   --job <id>
+node scripts/t2d.mjs logs --job <id> --tail 80 --follow 60
+node scripts/t2d.mjs stop --job <id>
 ```
 
-CLI 的编译运行时在 `skills/dsh-task2docker-studio/scripts/lib/`（由 `scripts/build-portable.mjs` 从无 DSH 依赖的 `src/backend/` 生成），所以 GitHub 克隆或整目录拷贝都无需构建。`src/*.ts` 始终是唯一事实来源。
+独立 CLI **只支持公钥 / agent 认证**。密码认证必须使用 DSH 的部署侧秘密配置。独立 CLI 没有 DSH 审批服务，只应在可信本地 Agent 环境中使用。
+
+可移植运行时由 `scripts/build-portable.mjs` 从无 DSH 依赖的后端生成，`src/backend/*.ts` 始终是事实来源。
+
+## 架构
+
+```text
+src/
+  index.ts             插件入口：Config + 审批 + Skill + 9 个工具
+  skill.ts             内置任务下发方法论
+  backend/
+    types.ts           Runner、SecretSource、JobRecord、SshClient、DockerOptions
+    permissions.ts     POSIX 所有者权限和 Windows ACL 替换
+    ssh.ts             SSH/SCP argv、Docker/原生命令、取消和输出上限
+    registry.ts        输入校验、秘密别名和原子状态存储
+    engine.ts          register / copy / run / status / logs / stop
+scripts/
+  clean.mjs            每次构建前删除生成产物
+  smoke.ts             确定性离线安全冒烟
+  build-portable.mjs   生成独立运行时并拒绝裸包导入
+```
+
+## 限制
+
+- runner 必须能从控制器通过 SSH 访问。
+- 容器模式要求 runner 安装 Docker、镜像包含 `bash`，且 runner 提供 `realpath` 用于挂载预检；原生模式要求远程 POSIX shell，并依赖 `setsid`、`mktemp`、`nohup`，跟随日志还需要 `timeout`。
+- 控制器进行密码认证时需要 `sshpass`。
+- 未暴露 GPU 或设备映射参数。需要 GPU 时，应使用预配置的 runner 镜像和部署侧 Docker 配置。
+- 返回日志是任务原始输出，可能包含秘密；应视为敏感的模型可见数据。
 
 ## 出处与许可
 
-MIT 许可（见 [LICENSE](LICENSE)）。v0.1 面向 OpenBayes / HyperAI GraphQL；v0.2 去除了厂家耦合，泛化为任意 SSH runner + 可选 Docker。与 DeepSeek、Docker 或任何云厂商无隶属或背书关系。
+MIT 许可。v0.1 面向 OpenBayes / HyperAI GraphQL，v0.2 去除厂家耦合。v0.6 从构建和发布包中清除旧 GraphQL 产物，并加入上述安全默认值。与 DeepSeek、Docker 或任何云厂商无隶属或背书关系。
 
 ## 开发
 
 ```sh
-pnpm install     # 需要访问 @deepseek-ai registry 包
-pnpm run build   # tsc -> lib/  + build:portable -> skills/.../scripts/lib
-pnpm run test    # 离线确定性冒烟（无网络、无 ssh）
-pnpm run check   # 构建 + 冒烟
+pnpm run clean
+pnpm run build   # clean -> tsc -> portable runtime
+pnpm run test    # 确定性离线安全冒烟
+pnpm run check   # clean -> typecheck -> smoke -> portable runtime -> CLI smoke
 ```
-
-## 限制（v0.2）
-
-- runner 必须能从本机 SSH 连上。容器化运行需要 runner 上有 Docker；原生运行不需要。
-- 原生后台运行记录 PID 和日志文件，但不采集容器式退出码。
-- 密码认证需要本机安装 `sshpass`；优先用公钥认证。
-- 暂无文件传输工具——产物用 `scp`/`rsync` 对拷，或在容器里挂载路径。

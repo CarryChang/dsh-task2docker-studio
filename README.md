@@ -4,34 +4,40 @@
 
 Task-to-Docker studio plugin for [DeepSeek Harness](https://github.com/deepseek-ai): offload compute from a weak or security-constrained host onto **servers you already control**. The host stays a controller — it registers a runner, sends a task, and follows the result.
 
-**Vendor-neutral.** A runner is any machine you can reach over SSH: a cloud server, a GPU box, a cluster entry node. No specific provider, no API key to a third party.
+**Vendor-neutral.** A runner is any machine you can reach over SSH: a cloud server, a GPU box, a cluster entry node. No provider SDK or third-party API key is required.
 
 Built for two scenarios:
 
-- **The host is weaker than the target.** A model won't fit, a build is too slow, a batch job is too big — run it on a server that can handle it.
-- **Safe execution.** Untrusted or experimental code runs in a throwaway Docker container on that server, isolated from the host you're typing on.
+- **The host is weaker than the target.** Run models, builds, or batch jobs on a server that can handle them.
+- **Separate experimental work from the controller.** Use a hardened container on the runner, or explicitly choose full-trust native execution.
 
-A task runs as a **detached container** when an image is set (recommended for isolation), or **backgrounded on the host** otherwise.
+A task runs as a **detached hardened container** when an image is set, or **backgrounded on the remote host** otherwise.
 
-## Also usable as a general Agent Skill
+## Security defaults
 
-The skill and its tools ship in the open Agent Skills format under [`skills/dsh-task2docker-studio/`](skills/dsh-task2docker-studio) — a `SKILL.md` plus a stdlib-only `scripts/t2d.mjs` CLI. Install it into Claude Code, Cursor, Copilot and other Agent-Skills agents (20+) with no DeepSeek Harness: it is the same dispatch logic, driven from the shell. See [the skill README section](#use-it-as-a-standalone-agent-skill).
+- Every model-visible `t2d_*` call requires one-shot user approval. Rejected, cancelled, and unavailable decisions fail closed.
+- SSH host-key checking defaults to `strict`; unknown host keys are rejected.
+- Password auth uses deployment-owned `secretRef` aliases bound to SSH host allowlists. Models cannot provide environment variable names or file paths.
+- SSH/SCP operations observe cancellation, wait for owned processes to exit, and cap captured output at 4 MiB per stream.
+- Runner/job state uses atomic owner-only writes. Raw task commands are not persisted.
+- Containers use a read-only root filesystem, bounded `/tmp`, no capabilities, no new privileges, a non-root user, no network by default, and PID/memory/CPU limits.
+- Native runs use a random owner-only log directory, a separate process group, and a recorded exit code.
 
 ## What it gives the agent
 
 | Tool | Purpose |
 |---|---|
-| `t2d_register_runner` | Add a runner: name, host, port, user, auth (`key`/`sshpass`), optional default image |
-| `t2d_list_runners` | Show registered runners (credential pointers only, never the secret) |
+| `t2d_register_runner` | Register a runner with key auth or a deployment-bound `secretRef` |
+| `t2d_list_runners` | List registered runners and secret aliases |
 | `t2d_remove_runner` | Forget a runner |
-| `t2d_copy_to` | Push a local file/dir (code, data, a skill) to a runner over scp |
-| `t2d_copy_from` | Pull artifacts (checkpoints, reports) from a runner back to the host |
-| `t2d_run` | Dispatch a command to a runner → a tracked job (container or native); optionally bind host paths into the container via `mounts` |
-| `t2d_status` | Poll a job: RUNNING / SUCCEEDED / FAILED / STOPPED + exit code |
-| `t2d_logs` | Tail a job's output, or live-follow it for a bounded window to watch a running task |
-| `t2d_stop` | Stop a job |
+| `t2d_copy_to` | Push a local file or directory over `scp` |
+| `t2d_copy_from` | Pull artifacts back over `scp` |
+| `t2d_run` | Dispatch a command as a tracked container or native job |
+| `t2d_status` | Poll state and exit code |
+| `t2d_logs` | Tail output or follow it for a bounded window |
+| `t2d_stop` | Stop the job and remove its container or private native logs |
 
-Plus a bundled skill (`task2docker-studio`) that teaches the loop: list → register → copy_to → run (with mounts) → status → logs → copy_from → stop, with container-vs-native, file-transfer and secrecy rules.
+The bundled `task2docker-studio` skill teaches the loop: list → register → copy_to → run → status → logs → copy_from → stop.
 
 ## Install (DeepSeek Harness)
 
@@ -39,104 +45,154 @@ Plus a bundled skill (`task2docker-studio`) that teaches the loop: list → regi
 dsh plugin --profile web add https://github.com/CarryChang/dsh-task2docker-studio
 ```
 
+The DSH plugin requires the `approval` service. A profile without an approval answerer fails closed for every tool call.
+
 ## Configure
 
-Register runners live (recommended), from chat:
+Register key-authenticated runners live:
 
-```
-> 我有一台服务器 203.0.113.10，root + 公钥免密，名字叫 gpu-box，帮我登记，之后训练都丢它上面跑
+```text
+> I have a server at 203.0.113.10, root with public-key auth. Register it as gpu-box.
 ```
 
-Or declare them in the profile's `cordis.yml` so they are ready on load:
+Or declare runners and trusted secrets in `cordis.yml`:
 
 ```yaml
 - id: task2docker
   name: dsh-task2docker-studio
   config:
-    stateDir: ''                 # default ~/.dsh-task2docker (runners.json + jobs.json)
+    stateDir: ''                 # default ~/.dsh-task2docker
     sshTimeoutSec: 60
+    sshHostKeyPolicy: strict     # strict or accept-new
+    secrets:
+      isolated-pw:
+        env: ISOLATED_PW         # exactly one of env or file
+        # file: /run/secrets/isolated_pw
+        hosts: [203.0.113.20]    # required host allowlist
+    docker:
+      network: none              # none or bridge
+      pidsLimit: 256
+      memory: 2g
+      cpus: 2
+      user: '65534:65534'
+      tmpfsSize: 256m
     runners:
       - name: gpu-box
         host: 203.0.113.10
         user: root
         auth: key
-        defaultImage: nvidia/cuda:12.4.1-base-ubuntu22.04
+        defaultImage: pytorch:2.4
       - name: isolated
         host: 203.0.113.20
         auth: sshpass
-        passwordEnv: ISOLATED_PW # or passwordFile: /run/secrets/isolated_pw
+        secretRef: isolated-pw
 ```
 
 ### Credentials
 
-- **Key / agent auth** stores nothing secret — the normal path.
-- **Password auth (`sshpass`)** stores only a pointer: `passwordEnv` names an environment variable, `passwordFile` names a 0600 file. The password is read at call time, never written to the ledger, and never returned in tool output.
+- **Key / agent auth** stores no secret and is the recommended path.
+- **Password auth** stores only the alias. The alias resolves to an environment variable or regular owner-only file at call time and is rejected for any host outside its allowlist.
+- `sshpass` must be installed on the controller for password auth. The password is passed through a temporary `0600` file that is removed after the SSH/SCP process exits.
+- Strict host-key checking requires the runner key to exist in the controller's `known_hosts` before use. Establish it through the normal SSH trust process.
+
+## Container policy
+
+Container runs always apply:
+
+```text
+--read-only
+--cap-drop=ALL
+--security-opt=no-new-privileges
+--init
+--tmpfs /tmp:rw,noexec,nosuid,size=<configured>
+--user <non-root numeric UID[:GID]>
+--entrypoint bash
+--network <none|bridge>
+--pids-limit <configured>
+--memory <configured>
+--cpus <configured>
+```
+
+Mounts are read-only by default. Set `readonly: false` only when the task must write through a staged host directory. Docker socket, root, `/dev`, `/proc`, `/sys`, `/run`, and `/var/run` host mounts are blocked. The runner also resolves each source with `realpath` before launch, so `.`/`//` aliases and symlinks to blocked control paths are rejected.
+
+This is stronger isolation, not a dedicated hostile-code sandbox. Containers share the runner kernel, and `bridge` networking permits external traffic. Use native mode only when full host access is required.
 
 ## Try it
 
-```
-> 把 ./train.py 丢到 gpu-box 上用 pytorch:2.4 镜像跑起来，跑完告诉我状态
-> 这段不受信任的脚本别在我本机跑，去 isolated 上开个容器执行，只看输出
-> run npm ci && npm test on my build server and tail the log
-```
-
-Send local code to a runner and mount it into the container, then watch the task as it runs and pull the
-result back:
-
-```
-> 把本地 ./src 目录传到 gpu-box 的 /data/src，然后挂载进容器跑 python /data/src/train.py，
-> 实时看 60 秒日志，跑完把 /data/out 拉回本地
+```text
+> Upload ./src to gpu-box at /data/src, mount it read-only, and run python /workspace/train.py in pytorch:2.4.
+> Show the job status and follow its log for 60 seconds.
+> Pull /data/out back to ./out when it finishes.
 ```
 
-## Architecture
+The normal file flow is:
 
-```
-src/
-  index.ts             plugin entry: Config + skill + 7 t2d_* tools (the only Cordis-facing file)
-  skill.ts             embedded task-to-runner methodology
-  backend/             DSH-free, offline-testable
-    types.ts           Runner, SshTarget, JobRecord, ExecResult, SshClient, Task2DockerError
-    ssh.ts             shell quoting, docker/native command composition, ssh/scp/sshpass argv, SSH client
-    registry.ts        runner + job JSON store; password-pointer resolution
-    engine.ts          Task2DockerEngine: register / list / remove / copyTo / copyFrom / run / status / logs / stop
-scripts/
-  smoke.ts             offline deterministic smoke (fake SSH client + temp store)
-  build-portable.mjs   derive the Agent-Skill CLI runtime from compiled DSH-free modules
-```
+1. `t2d_copy_to` stages code or data on the runner.
+2. `t2d_run` mounts the staged path into the container.
+3. `t2d_status` and `t2d_logs` observe the job.
+4. `t2d_copy_from` retrieves artifacts.
 
-The engine talks to runners through an injected `SshClient`, so the whole dispatch flow is unit-tested offline with a fake. Any SSH-reachable machine is a runner; no vendor SDK anywhere in the backend.
+## State and failure behavior
+
+- `runners.json` and `jobs.json` live under `stateDir` and are written atomically with owner-only permissions on POSIX. On Windows, inherited ACLs are removed and only the current user is granted access.
+- `jobs.json` stores a non-sensitive launch summary, not the raw command.
+- Native jobs record PID, private log path, and exit-code file. A nonzero exit becomes `FAILED`; a missing exit record becomes `UNKNOWN`.
+- Stopping a native job terminates its process group and removes its private log directory. Stopping a container removes it.
+- A cancelled SSH/SCP call settles only after the owned child process exits.
+- Legacy `passwordEnv` / `passwordFile` runner records are rejected. Re-register them with a configured `secretRef`.
 
 ## Use it as a standalone Agent Skill
 
-`skills/dsh-task2docker-studio/` is a self-contained Agent Skill (open format) — install it into Claude Code / Cursor / Copilot by copying the folder or via your agent's skill installer, then drive it through the shell:
+The open Agent Skill lives under [`skills/dsh-task2docker-studio/`](skills/dsh-task2docker-studio). It includes a standard-library-only CLI and can run without DSH:
 
 ```sh
 cd skills/dsh-task2docker-studio
 node scripts/t2d.mjs register --name gpu-box --host 203.0.113.10 --user root --image pytorch:2.4
-node scripts/t2d.mjs run --runner gpu-box --command "python train.py"        # detached container
+node scripts/t2d.mjs run --runner gpu-box --command "python train.py"
 node scripts/t2d.mjs status --job <id>
-node scripts/t2d.mjs logs   --job <id> --tail 80
-node scripts/t2d.mjs stop   --job <id>
+node scripts/t2d.mjs logs --job <id> --tail 80 --follow 60
+node scripts/t2d.mjs stop --job <id>
 ```
 
-The CLI's compiled runtime lives in `skills/dsh-task2docker-studio/scripts/lib/` (generated from the DSH-free `src/backend/` by `scripts/build-portable.mjs`), so a GitHub clone or a plain folder copy needs no build. `src/*.ts` stays the single source of truth.
+The standalone CLI supports **key/agent authentication only**. Password auth requires DSH's deployment-owned secret configuration. Use the standalone CLI only in a trusted local agent context; it does not provide DSH's approval service.
 
-## Provenance & license
+The portable runtime is generated from the DSH-free backend by `scripts/build-portable.mjs`. `src/backend/*.ts` remains the source of truth.
 
-MIT licensed (see [LICENSE](LICENSE)). v0.1 targeted OpenBayes / HyperAI GraphQL; v0.2 removed that vendor coupling and generalizes to any SSH runner with optional Docker. Not affiliated with or endorsed by DeepSeek, Docker, or any cloud provider.
+## Architecture
+
+```text
+src/
+  index.ts             plugin entry: Config + approval + skill + 9 tools
+  skill.ts             embedded dispatch methodology
+  backend/
+    types.ts           Runner, SecretSource, JobRecord, SshClient, DockerOptions
+    permissions.ts     owner-only POSIX modes and Windows ACL replacement
+    ssh.ts             SSH/SCP argv, Docker/native commands, cancellation, output limits
+    registry.ts        validation, secret aliases, atomic state store
+    engine.ts          register / copy / run / status / logs / stop
+scripts/
+  clean.mjs            removes generated outputs before every build
+  smoke.ts             deterministic offline security smoke
+  build-portable.mjs   generates the standalone runtime and rejects bare imports
+```
+
+## Limitations
+
+- Runners must be SSH-reachable from the controller.
+- Container runs require Docker on the runner, an image containing `bash`, and `realpath` on the runner for mount preflight. Native runs require a POSIX remote shell and `setsid`, `mktemp`, `nohup`, and `timeout` for followed logs.
+- `sshpass` is required on the controller for password auth.
+- No GPU or device mapping is exposed. Use a preconfigured runner image and deployment-specific Docker setup when GPU access is required.
+- Returned logs are raw task output and may contain secrets; treat them as sensitive model-visible data.
+
+## Provenance and license
+
+MIT licensed. v0.1 targeted OpenBayes / HyperAI GraphQL; v0.2 removed that coupling. v0.6 removes the retired generated GraphQL files from builds and releases and adds the security defaults above. Not affiliated with or endorsed by DeepSeek, Docker, or any cloud provider.
 
 ## Development
 
 ```sh
-pnpm install     # needs access to the @deepseek-ai registry packages
-pnpm run build   # tsc -> lib/  + build:portable -> skills/.../scripts/lib
-pnpm run test    # offline deterministic smoke (no network, no ssh)
-pnpm run check   # build + smoke
+pnpm run clean
+pnpm run build   # clean -> tsc -> portable runtime
+pnpm run test    # deterministic offline security smoke
+pnpm run check   # clean -> typecheck -> smoke -> portable runtime -> CLI smoke
 ```
-
-## Limitations (v0.2)
-
-- Runners must be SSH-reachable from the host. Containerized runs need Docker on the runner; native runs do not.
-- Native background runs track the PID and a log file but do not capture a container-style exit code.
-- `sshpass` must be installed on the host for password auth; prefer key auth.
-- No file transfer tool yet — copy artifacts with `scp`/`rsync` against the runner, or mount a path in the container.

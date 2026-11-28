@@ -1,7 +1,7 @@
 {
   "name": "dsh-task2docker-studio",
-  "description": "Task-to-Docker studio for DeepSeek Harness: offload work from a weak or security-constrained host onto the user's own servers. Register any SSH-reachable runner, push local files/skills with scp and mount them into a container, dispatch a command as a detached Docker container (isolation) or backgrounded on the host, monitor it via status and live log follow, pull artifacts back, and stop. Vendor-neutral — a cloud server you can ssh into is enough.",
-  "version": "0.5.0",
+  "description": "Task-to-Docker studio for DeepSeek Harness: offload work to user-owned SSH runners with mandatory tool approval, deployment-bound credentials, hardened containers, cancellable SSH/SCP, private native logs, and tracked status. Vendor-neutral — a cloud server you can ssh into is enough.",
+  "version": "0.6.0",
   "icon": "./icon.svg",
   "type": "module",
   "main": "lib/index.js",
@@ -17,13 +17,26 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "lib/**/*.js",
-    "lib/types/**/*.d.ts",
+    "lib/index.js",
+    "lib/skill.js",
+    "lib/backend/types.js",
+    "lib/backend/permissions.js",
+    "lib/backend/ssh.js",
+    "lib/backend/registry.js",
+    "lib/backend/engine.js",
+    "lib/types/index.d.ts",
+    "lib/types/skill.d.ts",
+    "lib/types/backend/types.d.ts",
+    "lib/types/backend/permissions.d.ts",
+    "lib/types/backend/ssh.d.ts",
+    "lib/types/backend/registry.d.ts",
+    "lib/types/backend/engine.d.ts",
     "cordis.patch.yml",
     "icon.svg",
     "SKILL.md",
     "skills",
     "scripts/build-portable.mjs",
+    "scripts/clean.mjs",
     "README.md",
     "README.zh-CN.md",
     "LICENSE",
@@ -53,15 +66,16 @@
     "remote-compute",
     "gpu",
     "task",
-    "openbayes",
-    "hyperai"
+    "security",
+    "approval"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-portable.mjs",
+    "clean": "node scripts/clean.mjs",
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/build-portable.mjs",
     "build:portable": "node scripts/build-portable.mjs",
     "test": "node --import tsx/esm scripts/smoke.ts",
-    "check": "tsc -p tsconfig.json && node --import tsx/esm scripts/smoke.ts && node scripts/build-portable.mjs && node skills/dsh-task2docker-studio/scripts/t2d.mjs list",
-    "prepack": "tsc -p tsconfig.json && node scripts/build-portable.mjs"
+    "check": "node scripts/clean.mjs && tsc -p tsconfig.json && node --import tsx/esm scripts/smoke.ts && node scripts/build-portable.mjs && node skills/dsh-task2docker-studio/scripts/t2d.mjs list",
+    "prepack": "node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/build-portable.mjs"
   },
   "engines": {
     "dsh": "^0.2.0-rc.1 || ^0.2.1-rc.1 || ^0.2.2-alpha.2",
@@ -72,19 +86,22 @@
     "@deepseek-ai/cordis": "^4.0.1 || ^4.0.6-alpha.1",
     "@deepseek-ai/schemastery": "*",
     "@deepseek-ai/dsh-tools": "^0.2.0-rc.1 || ^0.2.1-rc.1 || ^0.2.2-alpha.2",
-    "@deepseek-ai/dsh-skill": "^0.2.0-rc.1 || ^0.2.1-rc.1 || ^0.2.2-alpha.2"
+    "@deepseek-ai/dsh-skill": "^0.2.0-rc.1 || ^0.2.1-rc.1 || ^0.2.2-alpha.2",
+    "@deepseek-ai/dsh-user-approval": "^0.2.0-rc.1 || ^0.2.1-rc.1 || ^0.2.2-alpha.2"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": { "optional": true },
     "@deepseek-ai/schemastery": { "optional": true },
     "@deepseek-ai/dsh-tools": { "optional": true },
-    "@deepseek-ai/dsh-skill": { "optional": true }
+    "@deepseek-ai/dsh-skill": { "optional": true },
+    "@deepseek-ai/dsh-user-approval": { "optional": true }
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.2",
     "@deepseek-ai/schemastery": "^4.0.0",
     "@deepseek-ai/dsh-tools": "0.2.1-rc.3",
     "@deepseek-ai/dsh-skill": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-user-approval": "0.2.1-rc.3",
     "@types/node": "^22.19.0",
     "tsx": "^4.0.0",
     "typescript": "^5.6.0"

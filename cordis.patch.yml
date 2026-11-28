@@ -1,10 +1,9 @@
 # dsh-task2docker-studio bundle patch.
 # Mounts one plugin that contributes the task-to-runner dispatch methodology skill and registers the
-# t2d_register_runner / t2d_list_runners / t2d_remove_runner / t2d_run / t2d_status / t2d_logs /
-# t2d_stop tools. A runner is any SSH-reachable machine the user controls; runs go into a Docker
-# container when an image is set, or background on the host otherwise. Registered runners and the job
-# ledger persist under stateDir. Passwords are stored only as pointers (an env var name or a 0600 file
-# path) and are never logged or returned.
+# nine t2d_* tools. Every model call requires one-shot approval. A runner is any SSH-reachable
+# machine the user controls; runs use hardened Docker containers when an image is set, or private
+# background logs on the host otherwise. Registered runners and the job ledger persist under stateDir.
+# Password auth selects only a deployment-owned secret alias bound to an SSH host allowlist.
 
 - insert:
     - id: task2docker
@@ -12,6 +11,15 @@
       config:
         stateDir: ''            # default ~/.dsh-task2docker
         sshTimeoutSec: 60
+        sshHostKeyPolicy: strict  # strict requires a pre-existing known_hosts entry
+        secrets: {}               # alias -> {env|file, hosts}; never exposed to model input
+        docker:
+          network: none           # none or bridge
+          pidsLimit: 256
+          memory: 2g
+          cpus: 2
+          user: '65534:65534'  # canonical non-root numeric UID[:GID]
+          tmpfsSize: 256m
         # Optional runners registered on load, so the profile is ready to use:
         runners: []
         # - name: gpu-box
@@ -22,4 +30,8 @@
         # - name: isolated
         #   host: 203.0.113.20
         #   auth: sshpass
-        #   passwordEnv: MY_SERVER_PASSWORD   # or passwordFile: /run/secrets/my_server_pw
+        #   secretRef: isolated-pw
+        # secrets:
+        #   isolated-pw:
+        #     env: MY_SERVER_PASSWORD
+        #     hosts: [203.0.113.20]
