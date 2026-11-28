@@ -45,6 +45,25 @@
 dsh plugin --profile web add https://github.com/CarryChang/dsh-task2docker-studio
 ```
 
+### 从本地源码安装
+
+先克隆并构建插件：
+
+```sh
+git clone https://github.com/CarryChang/dsh-task2docker-studio.git
+cd dsh-task2docker-studio
+pnpm install
+pnpm run build
+```
+
+在 DSH 源码根目录执行，将 `<path>` 替换为插件目录的路径：
+
+```sh
+pnpm dsh plugin --profile web add <path>
+```
+
+已安装 DSH CLI 时，也可以使用 `dsh plugin --profile web add <path>`。本地安装会链接该目录；修改源码后，重新运行 `pnpm run build` 即可。
+
 DSH 插件需要 `approval` 服务。没有审批应答通道时，所有工具调用都会失败关闭。
 
 ## 配置

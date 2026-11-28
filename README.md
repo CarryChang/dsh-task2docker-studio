@@ -45,6 +45,25 @@ The bundled `task2docker-studio` skill teaches the loop: list → register → c
 dsh plugin --profile web add https://github.com/CarryChang/dsh-task2docker-studio
 ```
 
+### Install from a local checkout
+
+Clone and build the plugin first:
+
+```sh
+git clone https://github.com/CarryChang/dsh-task2docker-studio.git
+cd dsh-task2docker-studio
+pnpm install
+pnpm run build
+```
+
+Run the following from the DSH source root, replacing `<path>` with the plugin directory:
+
+```sh
+pnpm dsh plugin --profile web add <path>
+```
+
+If the DSH CLI is installed, you can also use `dsh plugin --profile web add <path>`. A local install links the directory; after changing the source, run `pnpm run build` again.
+
 The DSH plugin requires the `approval` service. A profile without an approval answerer fails closed for every tool call.
 
 ## Configure
